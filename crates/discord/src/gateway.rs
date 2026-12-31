@@ -472,12 +472,10 @@ fn take_auth_token(ready: &mut Value) -> Option<String> {
     }
 }
 
+use rand::Rng;
+
 fn jitter(max_ms: u64) -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    nanos % max_ms.max(1)
+    rand::thread_rng().gen_range(0..max_ms.max(1))
 }
 
 /// Each zlib-stream message ends with an empty sync flush.
