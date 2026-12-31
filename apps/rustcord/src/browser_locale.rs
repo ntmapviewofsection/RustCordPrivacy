@@ -6,8 +6,39 @@
 //! last reported, kept in `browser-languages.json` together with the PC's
 //! languages at the time. Before any login page, or once the PC's languages
 //! have changed, they are the ones WebView2 has for the PC's language.
+//!
+//! # ⚠️ Privacy mode (this fork)
+//!
+//! This file has been changed so that **the PC's real languages and time
+//! zone are never sent to Discord**. Instead:
+//!
+//! * [`load`] calls `discord::fingerprint::set_random_identity_locale()` to
+//!   install a random, self-consistent `(navigator.languages, IANA zone)`
+//!   pair for this session.
+//! * [`from_login_page`] does **not** accept the languages or zone the login
+//!   webview reports — it keeps the randomized values from [`load`]. It
+//!   still reads the account's own locale out of the login answer (that is
+//!   a per-account UI setting, not a fingerprint).
+//! * Nothing is persisted to `browser-languages.json` any more.
+//!
+//! **The login webview must be spoofed to report the same randomized
+//! identity** via `apps/rustcord/src/login-handoff.js` (override
+//! `navigator.languages`, `navigator.language`,
+//! `Intl.DateTimeFormat().resolvedOptions().timeZone`). Otherwise Discord
+//! sees a login page saying "en-US / UTC" handing over to a REST session
+//! saying "de / Europe/Berlin" — exactly the #153 failure mode this module
+//! was written to avoid. [`from_login_page`] logs a warning if it detects
+//! such a mismatch, but it cannot fix it.
+//!
+//! Trade-off: because the identity is regenerated every launch (no
+//! persistence), Discord sees a new "device" each time the app starts. That
+//! is the price of privacy — it looks like opening a fresh incognito tab.
+//! If you'd rather have a stable per-install identity, persist the pair in
+//! [`load`] yourself; see the comment there.
 
-use serde_json::{json, Value};
+#![allow(dead_code)] // helpers below are unused in privacy mode
+
+use serde_json::Value;
 
 fn file() -> Option<std::path::PathBuf> {
     crate::paths::config_dir().map(|d| d.join("browser-languages.json"))
@@ -18,45 +49,92 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 /// At startup, before the first request.
+///
+/// PRIVACY: the PC's real languages and time zone are NOT used. A random,
+/// self-consistent pair is installed for this session instead.
 pub fn load() {
-    match iana_time_zone::get_timezone() {
-        Ok(zone) if discord::fingerprint::set_timezone(&zone) => {}
-        Ok(_) | Err(_) => log::info!("identity: couldn't read the PC's time zone; sending none"),
-    }
-    let pc = pc_languages();
-    let saved = file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let from_page = saved.filter(|v| strings(&v["pc"]) == pc).map(|v| strings(&v["languages"])).filter(|l| discord::fingerprint::set_languages(l));
-    if from_page.is_none() {
-        discord::fingerprint::set_languages(&browser_languages(&pc));
-    }
-    let source = if from_page.is_some() { "as the login page reported them" } else { "from the PC's" };
-    log::info!("identity: languages {} ({source})", discord::fingerprint::languages().join(", "));
+    // Install a fresh random (languages, zone) pair. This replaces what used
+    // to be `iana_time_zone::get_timezone()` + `pc_languages()` /
+    // `browser_languages()` / `browser-languages.json` logic.
+    discord::fingerprint::set_random_identity_locale();
+    log::info!(
+        "identity: languages {} (privacy-randomized; the PC's real locale and zone are not sent)",
+        discord::fingerprint::languages().join(", ")
+    );
+
+    // If you'd rather keep one stable random identity per install (fewer
+    // "new device" flags from Discord, but linkable across launches), do this:
+    //
+    //     let saved = file().and_then(|f| std::fs::read(f).ok())
+    //         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    //     let applied = saved.as_ref().is_some_and(|v| {
+    //         discord::fingerprint::set_languages(&strings(&v["languages"]))
+    //             && v["zone"].as_str().is_some_and(discord::fingerprint::set_timezone)
+    //     });
+    //     if !applied {
+    //         discord::fingerprint::set_random_identity_locale();
+    //         if let Some(f) = file() {
+    //             let _ = std::fs::write(f, serde_json::json!({
+    //                 "languages": discord::fingerprint::languages(),
+    //                 "zone": discord::fingerprint::timezone(),
+    //             }).to_string());
+    //         }
+    //     }
+    //
+    // (That reintroduces cross-launch linkability; not recommended for
+    // "max privacy".)
 }
 
 /// What the login page reported (`env:` in login-handoff.js): its languages,
 /// its time zone and, with the login answer, the account's language. Taken
 /// at once, so the login it hands over next is used with the same.
+///
+/// PRIVACY: only the account's own locale is accepted from the login page.
+/// The languages and zone reported by the webview are ignored — the
+/// randomized identity installed by [`load`] is kept. The webview must be
+/// spoofed (login-handoff.js) to report the same values, so that the login
+/// page and the REST session Discord sees agree with each other (#153).
 pub fn from_login_page(text: &str) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
-    let languages = strings(&v["languages"]);
-    if languages != discord::fingerprint::languages() && discord::fingerprint::set_languages(&languages) {
-        log::info!("identity: languages {} (as the login page reports them)", languages.join(", "));
-        if let Some(f) = file() {
-            let _ = std::fs::write(f, json!({ "pc": pc_languages(), "languages": languages }).to_string());
-        }
-    }
-    // (Whether they agree, not the zone itself: logs end up in public issues.)
-    let system = discord::fingerprint::timezone();
-    if let Some(zone) = v["zone"].as_str().filter(|z| Some(*z) != system.as_deref()) {
-        if discord::fingerprint::set_timezone(zone) {
-            let why = if system.is_some() { "isn't the one the system named" } else { "is the only one known" };
-            log::info!("identity: the login page's time zone {why}; using the page's");
-        }
-    }
+
+    // Account locale: this is the account's own UI language, not a
+    // fingerprint. Applied as before.
     if let Some(locale) = v["locale"].as_str() {
         discord::http::set_account_locale(locale);
     }
+
+    // Verify the webview was spoofed to match our randomized identity.
+    // Never overwrite our values with the webview's — that would leak the
+    // PC's real locale/zone back in. A warning here means the login page's
+    // navigator.* / Intl overrides in login-handoff.js are missing or wrong.
+    let reported_languages = strings(&v["languages"]);
+    if reported_languages != discord::fingerprint::languages() {
+        log::warn!(
+            "identity: login page reports languages [{}] but randomized identity is [{}]; \
+             the webview spoof in login-handoff.js appears to be missing or broken — \
+             Discord may end this login (#153)",
+            reported_languages.join(", "),
+            discord::fingerprint::languages().join(", ")
+        );
+    }
+    let reported_zone = v["zone"].as_str();
+    if reported_zone != discord::fingerprint::timezone().as_deref() {
+        log::warn!(
+            "identity: login page reports time zone {:?} but randomized identity is {:?}; \
+             the webview spoof in login-handoff.js appears to be missing or broken — \
+             Discord may end this login (#153)",
+            reported_zone,
+            discord::fingerprint::timezone()
+        );
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Everything below is unchanged from upstream. It is no longer called by
+// `load` / `from_login_page` in privacy mode, but it is kept so the file
+// stays buildable if privacy mode is toggled off, and so the upstream tests
+// keep passing. `#![allow(dead_code)]` at the top suppresses the warnings.
+// ---------------------------------------------------------------------------
 
 /// The PC's display languages, most wanted first ("pt-BR", "en-US").
 #[cfg(windows)]
