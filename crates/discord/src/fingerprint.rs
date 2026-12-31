@@ -59,11 +59,30 @@
 //! ones, never handed over, never were. Now one connection, with one cookie
 //! jar kept in memory as a browser tab keeps it, signs in and then uses the
 //! login, and [`properties`] are written in the web client's order.
+//!
+//! # ⚠️ Privacy modifications (this fork)
+//!
+//! The functions [`randomize_platform`], [`set_random_identity_locale`],
+//! [`randomize_chrome_version`], [`randomize_client_build_number`] and the
+//! umbrella [`randomize_identity`] make the presented identity vary per
+//! session instead of being the host PC's real values.
+//!
+//! **These break the design invariant described above.** Each one creates a
+//! mismatch that Discord's anti-spam has historically flagged (see #153,
+//! #301). For full privacy you MUST also spoof the login webview to report
+//! the same values — see `apps/rustcord/src/login-handoff.js`. Without that,
+//! fresh logins will very likely be ended immediately.
+//!
+//! Call the `randomize_*` functions ONCE at startup, before the first
+//! request, and before the login webview is created. Do NOT call
+//! `set_chrome_version` afterward: it would overwrite the randomized value.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use rand::seq::SliceRandom;
+use rand::Rng;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 /// Chrome version advertised on Windows and Linux when the PC's own isn't
 /// known (stable on 2026-11-22).
@@ -91,6 +110,60 @@ static LIVE_BUILD: AtomicU64 = AtomicU64::new(0);
 static LANGUAGES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ZONE: RwLock<Option<String>> = RwLock::new(None);
 
+// ---------------------------------------------------------------------------
+// Platform spoofing
+//
+// The original code decided the OS via `cfg!(target_os = ...)`, which is
+// fixed at compile time. For privacy we allow a runtime override; when unset,
+// behaviour is identical to before (the real OS).
+// ---------------------------------------------------------------------------
+
+/// The OS whose fingerprint we present to Discord.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    Windows,
+    Linux,
+    MacOS,
+}
+
+static PLATFORM: RwLock<Option<Platform>> = RwLock::new(None);
+
+/// The OS fingerprint currently in use. Defaults to the real OS.
+pub fn platform() -> Platform {
+    if let Some(p) = *PLATFORM.read().unwrap_or_else(PoisonError::into_inner) {
+        return p;
+    }
+    match std::env::consts::OS {
+        "macos" => Platform::MacOS,
+        "windows" => Platform::Windows,
+        _ => Platform::Linux,
+    }
+}
+
+/// Override the OS fingerprint for this process. Call at startup, before the
+/// first request, and before the login webview is created.
+///
+/// ⚠️ The login webview must be spoofed to report the same OS (see
+/// `login-handoff.js`), or Discord sees a Windows REST call handing off from
+/// a macOS webview and ends the login (#153).
+pub fn set_platform(p: Platform) {
+    *PLATFORM.write().unwrap_or_else(PoisonError::into_inner) = Some(p);
+}
+
+/// Pick a random OS fingerprint for this session. Same warnings as
+/// [`set_platform`].
+pub fn randomize_platform() -> Platform {
+    let p = *[Platform::Windows, Platform::Linux, Platform::MacOS]
+        .choose(&mut rand::thread_rng())
+        .expect("non-empty array");
+    set_platform(p);
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Locale + timezone
+// ---------------------------------------------------------------------------
+
 /// Discord's interface languages, in the order of web's language list (its
 /// `languages.json`, 2026-12-06): the order decides "es-MX" → es-419.
 const DISCORD_LOCALES: &[&str] = &[
@@ -109,13 +182,13 @@ fn language_tag(tag: &str) -> bool {
 pub fn set_languages(languages: &[String]) -> bool {
     let ok = !languages.is_empty() && languages.len() <= 16 && languages.iter().all(|l| language_tag(l));
     if ok {
-        *LANGUAGES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = languages.to_vec();
+        *LANGUAGES.write().unwrap_or_else(PoisonError::into_inner) = languages.to_vec();
     }
     ok
 }
 
 pub fn languages() -> Vec<String> {
-    let l = LANGUAGES.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let l = LANGUAGES.read().unwrap_or_else(PoisonError::into_inner);
     if l.is_empty() {
         vec!["en-US".into(), "en".into()]
     } else {
@@ -143,14 +216,55 @@ pub fn accept_language() -> String {
 pub fn set_timezone(zone: &str) -> bool {
     let ok = (1..=64).contains(&zone.len()) && zone.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-+".contains(&b));
     if ok {
-        *ZONE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(zone.to_owned());
+        *ZONE.write().unwrap_or_else(PoisonError::into_inner) = Some(zone.to_owned());
     }
     ok
 }
 
 /// `X-Discord-Timezone`; web leaves the header out when it has no zone.
 pub fn timezone() -> Option<String> {
-    ZONE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    ZONE.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Pick a random but self-consistent `(navigator.languages, time zone)` pair.
+/// Call once at startup, before the first request.
+///
+/// ⚠️ The login webview must report the same pair via `navigator.languages`
+/// and `Intl.DateTimeFormat().resolvedOptions().timeZone` — override these in
+/// `login-handoff.js`. Discord ends logins whose locale/zone changes between
+/// the login page and the subsequent REST call (#153).
+pub fn set_random_identity_locale() {
+    let mut rng = rand::thread_rng();
+    // Pairs a real browser on that locale would actually report together.
+    // Extend freely, but keep each pair plausible (a German browser on
+    // `America/Sao_Paulo` is itself suspicious).
+    let pairs: &[(&[&str], &str)] = &[
+        (&["en-US", "en"], "America/New_York"),
+        (&["en-US", "en"], "America/Chicago"),
+        (&["en-US", "en"], "America/Los_Angeles"),
+        (&["en-US", "en"], "America/Denver"),
+        (&["en-US", "en"], "America/Phoenix"),
+        (&["en-GB", "en"], "Europe/London"),
+        (&["en-AU", "en"], "Australia/Sydney"),
+        (&["en-CA", "en", "fr-CA"], "America/Toronto"),
+        (&["de", "en"], "Europe/Berlin"),
+        (&["de-CH", "en"], "Europe/Zurich"),
+        (&["fr", "en"], "Europe/Paris"),
+        (&["fr-CA", "en"], "America/Toronto"),
+        (&["es-ES", "es"], "Europe/Madrid"),
+        (&["es-MX", "es"], "America/Mexico_City"),
+        (&["it", "en"], "Europe/Rome"),
+        (&["nl", "en"], "Europe/Amsterdam"),
+        (&["pl", "en"], "Europe/Warsaw"),
+        (&["sv-SE", "en"], "Europe/Stockholm"),
+        (&["ja", "en"], "Asia/Tokyo"),
+        (&["ko", "en"], "Asia/Seoul"),
+        (&["pt-BR", "pt", "en"], "America/Sao_Paulo"),
+        (&["ru", "en"], "Europe/Moscow"),
+    ];
+    let (langs, zone) = pairs.choose(&mut rng).expect("non-empty pairs");
+    set_languages(&langs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    set_timezone(zone);
 }
 
 /// `X-Discord-Locale` until the account's own language is known: the
@@ -177,9 +291,16 @@ fn discord_locale_for(tag: &str) -> &'static str {
         .unwrap_or("en-US")
 }
 
+// ---------------------------------------------------------------------------
+// Browser version / build
+// ---------------------------------------------------------------------------
+
 /// Use the Chromium version this PC has (`158.0.4370.33`, WebView2's on
 /// Windows) when it's newer than [`CHROME_MAJOR`]. Call at startup, before
 /// the first request: the identity must not change mid-session.
+///
+/// ⚠️ If you call [`randomize_chrome_version`], do NOT call this afterward —
+/// it overwrites the randomized value with the host PC's real one.
 pub fn set_chrome_version(version: &str) {
     let major = version.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
     // A major version every 4 weeks; anything far ahead is garbage.
@@ -188,12 +309,52 @@ pub fn set_chrome_version(version: &str) {
     }
 }
 
+/// Pick a random Chrome major version within the range the TLS profile
+/// (`Chrome149` in [`browser_emulation`]) still matches. Every Chrome profile
+/// since 132 shares that handshake/settings per the module comment, so
+/// 149..=158 is safe.
+///
+/// ⚠️ Only applies when [`platform`] is not `MacOS`; Safari uses
+/// [`SAFARI_VERSION`] instead. Call before the first request and before the
+/// login webview is created.
+pub fn randomize_chrome_version() {
+    if platform() == Platform::MacOS {
+        return;
+    }
+    let major = rand::thread_rng().gen_range(149..=158);
+    LIVE_CHROME.store(major, Ordering::Relaxed);
+}
+
 /// Use a newer web client build number (see [`fetch_client_build_number`]).
 /// Call at startup, before the first request.
 pub fn set_client_build_number(build: u64) {
     if plausible_build(build) {
         LIVE_BUILD.store(build, Ordering::Relaxed);
     }
+}
+
+/// Jitter the claimed web build number within the plausible range. Low value
+/// on its own (Discord tolerates somewhat stale builds), but free.
+///
+/// ⚠️ A build number too far ahead of what Discord actually ships is itself
+/// a tell. The jitter here is capped at 200k, well below `plausible_build`'s
+/// 1M ceiling.
+pub fn randomize_client_build_number() {
+    let jitter = rand::thread_rng().gen_range(0..200_000u64);
+    set_client_build_number(CLIENT_BUILD_NUMBER + jitter);
+}
+
+/// Convenience: randomize everything. Call once at startup, before the first
+/// request and before the login webview is created.
+///
+/// ⚠️ See each individual function's warnings. In particular, the login
+/// webview MUST be spoofed to match via `login-handoff.js`, or fresh logins
+/// will fail (#153).
+pub fn randomize_identity() {
+    randomize_platform();
+    set_random_identity_locale();
+    randomize_chrome_version();
+    randomize_client_build_number();
 }
 
 /// A build web could be on: the built-in one (web hasn't moved on since this
@@ -210,33 +371,37 @@ fn chrome_major() -> u32 {
     CHROME_MAJOR.max(LIVE_CHROME.load(Ordering::Relaxed))
 }
 
+// ---------------------------------------------------------------------------
+// Platform-derived fields (all read `platform()` at runtime now)
+// ---------------------------------------------------------------------------
+
 pub fn os_name() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "Mac OS X",
-        "windows" => "Windows",
-        _ => "Linux",
+    match platform() {
+        Platform::MacOS => "Mac OS X",
+        Platform::Windows => "Windows",
+        Platform::Linux => "Linux",
     }
 }
 
 fn platform_token() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "Macintosh; Intel Mac OS X 10_15_7",
-        "windows" => "Windows NT 10.0; Win64; x64",
-        _ => "X11; Linux x86_64",
+    match platform() {
+        Platform::MacOS => "Macintosh; Intel Mac OS X 10_15_7",
+        Platform::Windows => "Windows NT 10.0; Win64; x64",
+        Platform::Linux => "X11; Linux x86_64",
     }
 }
 
 /// The OS version as the web client reads it out of the user agent.
 fn os_version() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "10.15.7",
-        "windows" => "10",
-        _ => "",
+    match platform() {
+        Platform::MacOS => "10.15.7",
+        Platform::Windows => "10",
+        Platform::Linux => "",
     }
 }
 
 pub fn browser() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if platform() == Platform::MacOS {
         "Safari"
     } else {
         "Chrome"
@@ -244,7 +409,7 @@ pub fn browser() -> &'static str {
 }
 
 pub fn browser_version() -> String {
-    if cfg!(target_os = "macos") {
+    if platform() == Platform::MacOS {
         SAFARI_VERSION.to_owned()
     } else {
         format!("{}.0.0.0", chrome_major())
@@ -253,7 +418,7 @@ pub fn browser_version() -> String {
 
 /// `User-Agent` shared by REST and the login webview.
 pub fn user_agent() -> String {
-    if cfg!(target_os = "macos") {
+    if platform() == Platform::MacOS {
         format!(
             "Mozilla/5.0 ({}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{SAFARI_VERSION} Safari/605.1.15",
             platform_token()
@@ -271,14 +436,19 @@ pub fn user_agent() -> String {
 /// `-Mobile`, `-Platform`), for the version [`user_agent`] names. None on
 /// macOS, where RustCord says it is Safari, which sends none.
 pub fn client_hints() -> Option<[(&'static str, String); 3]> {
-    if cfg!(target_os = "macos") {
+    if platform() == Platform::MacOS {
         return None;
     }
-    let platform = match std::env::consts::OS {
-        "windows" => "\"Windows\"",
-        _ => "\"Linux\"",
+    let platform_str = match platform() {
+        Platform::Windows => "\"Windows\"",
+        Platform::Linux => "\"Linux\"",
+        Platform::MacOS => unreachable!(),
     };
-    Some([("sec-ch-ua", chrome_brands(chrome_major())), ("sec-ch-ua-mobile", "?0".into()), ("sec-ch-ua-platform", platform.into())])
+    Some([
+        ("sec-ch-ua", chrome_brands(chrome_major())),
+        ("sec-ch-ua-mobile", "?0".into()),
+        ("sec-ch-ua-platform", platform_str.into()),
+    ])
 }
 
 /// `Sec-CH-UA` for Chrome `major`, as Chromium builds it
@@ -353,7 +523,7 @@ pub fn super_properties() -> String {
 /// The `Accept-Encoding` of the browser [`user_agent`] names: Safari has no
 /// zstd.
 pub fn accept_encoding() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if platform() == Platform::MacOS {
         "gzip, deflate, br"
     } else {
         "gzip, deflate, br, zstd"
@@ -452,15 +622,13 @@ pub(crate) fn header_order(names: &[&'static str]) -> wreq::header::OrigHeaderMa
 /// since 132 has the same handshake and settings, which is why one that is
 /// a few versions behind the user agent still matches it.
 pub(crate) fn browser_emulation() -> wreq_util::Emulation {
-    use wreq_util::{Emulation, Platform, Profile};
-    let (profile, platform) = if cfg!(target_os = "macos") {
-        (Profile::Safari18_5, Platform::MacOS)
-    } else if cfg!(target_os = "linux") {
-        (Profile::Chrome149, Platform::Linux)
-    } else {
-        (Profile::Chrome149, Platform::Windows)
+    use wreq_util::{Emulation, Platform as WreqPlatform, Profile};
+    let (profile, plat) = match platform() {
+        Platform::MacOS => (Profile::Safari18_5, WreqPlatform::MacOS),
+        Platform::Linux => (Profile::Chrome149, WreqPlatform::Linux),
+        Platform::Windows => (Profile::Chrome149, WreqPlatform::Windows),
     };
-    Emulation::builder().profile(profile).platform(platform).headers(false).build()
+    Emulation::builder().profile(profile).platform(plat).headers(false).build()
 }
 
 /// The order and spelling of the headers with which a browser opens a page
@@ -503,25 +671,41 @@ const SCRIPT_HEADER_ORDER: [&str; 14] = [
 /// The request for one of Discord's pages, or for a script `of` one, the way
 /// a browser makes it.
 pub(crate) fn page_load(client: &wreq::Client, url: &str, of: Option<&str>) -> wreq::RequestBuilder {
-    let mut req = client.get(url).header("user-agent", user_agent()).header("accept-language", accept_language()).header("accept-encoding", accept_encoding());
+    let mut req = client
+        .get(url)
+        .header("user-agent", user_agent())
+        .header("accept-language", accept_language())
+        .header("accept-encoding", accept_encoding());
     for (name, value) in client_hints().into_iter().flatten() {
         req = req.header(name, value);
     }
     let what = match of {
-        Some(page) => [("accept", "*/*"), ("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "script"), ("referer", page)],
+        Some(page) => [
+            ("accept", "*/*"),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-dest", "script"),
+            ("referer", page),
+        ],
         None => {
-            let accept = if cfg!(target_os = "macos") {
+            let accept = if platform() == Platform::MacOS {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             } else {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
             };
-            [("accept", accept), ("sec-fetch-site", "none"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document"), ("upgrade-insecure-requests", "1")]
+            [
+                ("accept", accept),
+                ("sec-fetch-site", "none"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+                ("upgrade-insecure-requests", "1"),
+            ]
         }
     };
     for (name, value) in what {
         req = req.header(name, value);
     }
-    if cfg!(target_os = "macos") {
+    if platform() == Platform::MacOS {
         return req;
     }
     if of.is_none() {
@@ -571,11 +755,22 @@ fn build_number_in(js: &str) -> Option<u64> {
 
 /// The identity's languages and zone are process-wide, and tests run in
 /// parallel: those that change them or compare two snapshots of the
-/// identity (here and in other modules) take turns.
+/// identity (here and in other modules) take turns. Since this fork, the
+/// same lock also serializes tests that touch [`platform`], the Chrome
+/// version or the build number.
 #[cfg(test)]
 pub(crate) fn identity_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_identity_for_tests() {
+    *PLATFORM.write().unwrap_or_else(PoisonError::into_inner) = None;
+    LIVE_CHROME.store(0, Ordering::Relaxed);
+    LIVE_BUILD.store(0, Ordering::Relaxed);
+    LANGUAGES.write().unwrap_or_else(PoisonError::into_inner).clear();
+    *ZONE.write().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 #[cfg(test)]
@@ -611,6 +806,7 @@ mod tests {
     #[test]
     fn the_identity_is_consistent_with_itself() {
         let _turn = identity_turn();
+        reset_identity_for_tests();
         let p = serde_json::to_value(properties()).unwrap();
         // One user agent everywhere, and the version in it is the version claimed.
         assert_eq!(p["browser_user_agent"], user_agent());
@@ -628,6 +824,7 @@ mod tests {
     #[test]
     fn the_properties_are_written_in_the_web_clients_order() {
         let _turn = identity_turn();
+        reset_identity_for_tests();
         let header = String::from_utf8(STANDARD.decode(super_properties()).unwrap()).unwrap();
         // The order web's code builds them in (web build 693686, 2026-12-13).
         let order = [
@@ -652,16 +849,20 @@ mod tests {
 
     #[test]
     fn only_newer_versions_are_taken() {
+        let _turn = identity_turn();
+        reset_identity_for_tests();
         set_chrome_version("12.0.1");
         set_chrome_version("not a version");
         assert_eq!(chrome_major(), CHROME_MAJOR);
         set_client_build_number(5);
         assert_eq!(client_build_number(), CLIENT_BUILD_NUMBER);
+        reset_identity_for_tests();
     }
 
     #[test]
     fn language_and_zone_are_the_browsers() {
         let _turn = identity_turn();
+        reset_identity_for_tests();
         // Until the app sets them: en-US, and no zone (as web without one).
         assert_eq!(accept_language(), "en-US,en;q=0.9");
         assert_eq!((discord_locale(), timezone()), ("en-US", None));
@@ -672,8 +873,7 @@ mod tests {
         assert_eq!(properties().system_locale, "pt-BR");
         assert_eq!((discord_locale(), timezone().as_deref()), ("pt-BR", Some("America/Sao_Paulo")));
         // Back to the defaults for the other tests.
-        LANGUAGES.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        *ZONE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        reset_identity_for_tests();
     }
 
     #[test]
@@ -704,5 +904,83 @@ mod tests {
         assert_eq!(chrome_brands(124), r#""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99""#);
         assert_eq!(chrome_brands(131), r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#);
         assert_eq!(chrome_brands(156), r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#);
+    }
+
+    // -----------------------------------------------------------------------
+    // New tests for the privacy modifications
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn platform_spoof_changes_all_derived_fields_together() {
+        let _turn = identity_turn();
+        reset_identity_for_tests();
+
+        // Default: real OS.
+        set_platform(Platform::Windows);
+        assert_eq!(os_name(), "Windows");
+        assert_eq!(browser(), "Chrome");
+        assert!(user_agent().contains("Windows NT 10.0"));
+        assert!(client_hints().is_some());
+        assert_eq!(accept_encoding(), "gzip, deflate, br, zstd");
+
+        // Spoof macOS: everything flips together.
+        set_platform(Platform::MacOS);
+        assert_eq!(os_name(), "Mac OS X");
+        assert_eq!(browser(), "Safari");
+        assert!(user_agent().contains("Macintosh"));
+        assert!(user_agent().contains(SAFARI_VERSION));
+        assert!(client_hints().is_none());
+        assert_eq!(accept_encoding(), "gzip, deflate, br");
+
+        set_platform(Platform::Linux);
+        assert_eq!(os_name(), "Linux");
+        assert_eq!(browser(), "Chrome");
+        assert!(user_agent().contains("X11; Linux"));
+        assert!(client_hints().is_some());
+
+        reset_identity_for_tests();
+    }
+
+    #[test]
+    fn randomize_chrome_version_stays_in_profile_range() {
+        let _turn = identity_turn();
+        reset_identity_for_tests();
+
+        set_platform(Platform::Windows);
+        for _ in 0..50 {
+            randomize_chrome_version();
+            let m = chrome_major();
+            assert!((149..=158).contains(&m), "chrome_major() out of profile range: {m}");
+            // UA and client hints must agree with the randomized version.
+            assert!(user_agent().contains(&format!("Chrome/{m}")));
+            assert!(client_hints().unwrap()[0].1.contains(&format!("\"Chromium\";v=\"{m}\"")));
+        }
+
+        // On spoofed macOS, randomize_chrome_version must not touch the UA.
+        set_platform(Platform::MacOS);
+        randomize_chrome_version();
+        assert!(user_agent().contains(SAFARI_VERSION));
+
+        reset_identity_for_tests();
+    }
+
+    #[test]
+    fn randomize_locale_produces_a_consistent_pair() {
+        let _turn = identity_turn();
+        reset_identity_for_tests();
+        for _ in 0..20 {
+            set_random_identity_locale();
+            let langs = languages();
+            let zone = timezone().expect("timezone always set by randomizer");
+            // Every language tag is valid.
+            assert!(!langs.is_empty());
+            assert!(langs.iter().all(|l| language_tag(l)));
+            // Zone is a plausible IANA name.
+            assert!(!zone.is_empty());
+            assert!(zone.contains('/'), "zone should be Region/City: {zone}");
+            // Discord locale is derived from the first language, never panics.
+            let _ = discord_locale();
+        }
+        reset_identity_for_tests();
     }
 }
